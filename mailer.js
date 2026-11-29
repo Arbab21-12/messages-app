@@ -4,16 +4,21 @@
  * اختيار وسيلة الإرسال (بالأولوية):
  *  أ) MAIL_OUTBOX مضبوط (اختبار/تطوير): تُلحق كل رسالة كسطر JSON
  *     {to, subject, text} في ذلك الملف وتُعدّ مُرسلة.
- *  ب) SMTP2GO_API_KEY مضبوط: إرسال عبر واجهة SMTP2GO البرمجية (HTTPS —
+ *  ب) Gmail API: عند ضبط GMAIL_API_CLIENT_ID و GMAIL_API_CLIENT_SECRET
+ *     و GMAIL_API_REFRESH_TOKEN معاً — إرسال عبر واجهة Gmail البرمجية
+ *     (HTTPS فقط، صلاحية gmail.send) برمز وصول يُجدَّد من رمز التحديث.
+ *     المُرسِل: GMAIL_API_FROM، أو MAIL_FROM عند غيابه. ضبط جزئي (بعض
+ *     المتغيرات فقط) = إعداد ناقص: تُتخطى الوسيلة ويُسجَّل التحذير مرة.
+ *  ج) SMTP2GO_API_KEY مضبوط: إرسال عبر واجهة SMTP2GO البرمجية (HTTPS —
  *     المنفذ 443 لا تحجبه بيئات الاستضافة التي تحجب منافذ SMTP الصادرة).
  *     المُرسِل: MAIL_FROM، أو SMTP_USER عند غيابه.
- *  ج) MAILJET_API_KEY + MAILJET_API_SECRET مضبوطان: إرسال عبر واجهة Mailjet
+ *  د) MAILJET_API_KEY + MAILJET_API_SECRET مضبوطان: إرسال عبر واجهة Mailjet
  *     البرمجية (HTTPS). المُرسِل: MAIL_FROM، أو SMTP_USER عند غيابه.
- *  د) BREVO_API_KEY مضبوط: إرسال عبر واجهة Brevo البرمجية (HTTPS).
+ *  هـ) BREVO_API_KEY مضبوط: إرسال عبر واجهة Brevo البرمجية (HTTPS).
  *     المُرسِل: MAIL_FROM، أو SMTP_USER عند غيابه.
- *  هـ) SMTP_USER + SMTP_PASS مضبوطان: إرسال SMTP حقيقي (Gmail افتراضياً) —
+ *  و) SMTP_USER + SMTP_PASS مضبوطان: إرسال SMTP حقيقي (Gmail افتراضياً) —
  *     TLS ضمني على المنفذ 465، أو STARTTLS على 587 عند ضبط SMTP_PORT=587.
- *  و) غير ذلك: البريد معطّل — mailEnabled() ترجع false.
+ *  ز) غير ذلك: البريد معطّل — mailEnabled() ترجع false.
  */
 const fs = require('fs');
 const net = require('net');
@@ -34,9 +39,29 @@ const MAILJET_API_URL = process.env.MAILJET_API_URL || 'https://api.mailjet.com/
 const SMTP2GO_API_KEY = process.env.SMTP2GO_API_KEY || '';
 const SMTP2GO_API_URL = process.env.SMTP2GO_API_URL || 'https://api.smtp2go.com/v3/email/send';
 const MAIL_FROM = process.env.MAIL_FROM || '';
+const GMAIL_API_CLIENT_ID = process.env.GMAIL_API_CLIENT_ID || '';
+const GMAIL_API_CLIENT_SECRET = process.env.GMAIL_API_CLIENT_SECRET || '';
+const GMAIL_API_REFRESH_TOKEN = process.env.GMAIL_API_REFRESH_TOKEN || '';
+const GMAIL_API_FROM = process.env.GMAIL_API_FROM || '';
+const GMAIL_API_TOKEN_URL = process.env.GMAIL_API_TOKEN_URL || 'https://oauth2.googleapis.com/token';
+const GMAIL_API_BASE_URL = (process.env.GMAIL_API_BASE_URL || 'https://gmail.googleapis.com').replace(/\/+$/, '');
+
+const GMAIL_API_CONFIGURED = !!(GMAIL_API_CLIENT_ID && GMAIL_API_CLIENT_SECRET && GMAIL_API_REFRESH_TOKEN);
+const GMAIL_API_PARTIAL = !GMAIL_API_CONFIGURED && !!(GMAIL_API_CLIENT_ID || GMAIL_API_CLIENT_SECRET || GMAIL_API_REFRESH_TOKEN);
+let gmailApiMisconfigLogged = false;
+/** هل وسيلة Gmail API جاهزة؟ ضبط جزئي = تُتخطى مع تسجيل تحذير مرة واحدة
+ *  فقط (بلا أي قيم). */
+function gmailApiReady() {
+  if (GMAIL_API_CONFIGURED) return true;
+  if (GMAIL_API_PARTIAL && !gmailApiMisconfigLogged) {
+    gmailApiMisconfigLogged = true;
+    console.error('[mail] gmail-api misconfigured: إعدادات Gmail API ناقصة (يلزم GMAIL_API_CLIENT_ID و GMAIL_API_CLIENT_SECRET و GMAIL_API_REFRESH_TOKEN معاً) — تُتخطى هذه الوسيلة');
+  }
+  return false;
+}
 
 function mailEnabled() {
-  return !!MAIL_OUTBOX || !!SMTP2GO_API_KEY || !!(MAILJET_API_KEY && MAILJET_API_SECRET) || !!BREVO_API_KEY || !!(SMTP_USER && SMTP_PASS);
+  return !!MAIL_OUTBOX || gmailApiReady() || !!SMTP2GO_API_KEY || !!(MAILJET_API_KEY && MAILJET_API_SECRET) || !!BREVO_API_KEY || !!(SMTP_USER && SMTP_PASS);
 }
 
 // ---------- عميل SMTP مصغّر ----------
@@ -351,17 +376,120 @@ async function sendViaBrevo({ to, subject, text }) {
   throw new Error(`فشل إرسال Brevo: HTTP ${status}${detail ? ' — ' + detail : ''}`);
 }
 
+// ---------- إرسال عبر واجهة Gmail البرمجية (HTTPS + OAuth2) ----------
+// رمز وصول قصير العمر يُستبدل برمز التحديث المخزَّن في البيئة (صلاحية
+// gmail.send فقط)، ويُخزَّن في الذاكرة حتى ~٥ دقائق قبل انتهائه فلا يُعاد
+// التبادل مع كل رسالة. الإرسال: POST messages/send بحمولة { raw } فيها
+// رسالة RFC 822 كاملة بترميز base64url. عند ردّ 401 من الإرسال يُجدَّد
+// الرمز قسراً وتُعاد المحاولة مرة واحدة فقط. لا تُسجَّل الرموز (وصول/
+// تحديث) ولا نص الرسالة/الرمز في أي مكان — خطوات [mail] فقط.
+let gmailAccessCache = null;   // { token, expiresAt }
+let gmailTokenInFlight = null; // وعد تبادل جارٍ — يمنع تبادلات متزامنة مكررة
+
+async function gmailApiAccessToken(forceRefresh = false) {
+  if (!forceRefresh && gmailAccessCache && Date.now() < gmailAccessCache.expiresAt) {
+    return gmailAccessCache.token;
+  }
+  if (!forceRefresh && gmailTokenInFlight) return gmailTokenInFlight;
+  const exchange = (async () => {
+    const form = new URLSearchParams({
+      client_id: GMAIL_API_CLIENT_ID,
+      client_secret: GMAIL_API_CLIENT_SECRET,
+      refresh_token: GMAIL_API_REFRESH_TOKEN,
+      grant_type: 'refresh_token',
+    }).toString();
+    const res = await fetch(GMAIL_API_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form,
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw new Error(`فشل تجديد رمز وصول Gmail API: HTTP ${res.status}`);
+    const data = await res.json().catch(() => ({}));
+    if (!data.access_token) throw new Error('فشل تجديد رمز وصول Gmail API: ردّ بلا access_token');
+    const ttlSec = Math.max(60, (Number(data.expires_in) || 3600) - 300);
+    gmailAccessCache = { token: data.access_token, expiresAt: Date.now() + ttlSec * 1000 };
+    return data.access_token;
+  })();
+  gmailTokenInFlight = exchange;
+  try {
+    return await exchange;
+  } finally {
+    if (gmailTokenInFlight === exchange) gmailTokenInFlight = null;
+  }
+}
+
+function gmailApiRawMessage({ from, to, subject, text }) {
+  const message = [
+    `From: ${from}`,
+    `To: ${to}`,
+    `Subject: ${encodeWord(subject)}`,
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset="UTF-8"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    base64Wrap(text),
+  ].join('\r\n');
+  return Buffer.from(message, 'utf8').toString('base64url');
+}
+
+function gmailApiSendOnce(accessToken, raw) {
+  return fetch(`${GMAIL_API_BASE_URL}/gmail/v1/users/me/messages/send`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ raw }),
+    signal: AbortSignal.timeout(15000),
+  });
+}
+
+async function sendViaGmailApi({ to, subject, text }) {
+  const from = GMAIL_API_FROM || MAIL_FROM;
+  if (!from) {
+    const err = new Error('بريد المُرسِل غير مضبوط: اضبط GMAIL_API_FROM (أو MAIL_FROM) لاستخدام Gmail API');
+    console.error('[mail] gmail-api failed:', err.message);
+    throw err;
+  }
+  const raw = gmailApiRawMessage({ from, to, subject, text });
+  let res;
+  try {
+    let accessToken = await gmailApiAccessToken();
+    res = await gmailApiSendOnce(accessToken, raw);
+    if (res.status === 401) {
+      // الرمز المُخزَّن منتهٍ/مُبطَل عند Google: تجديد قسري + إعادة واحدة
+      accessToken = await gmailApiAccessToken(true);
+      res = await gmailApiSendOnce(accessToken, raw);
+    }
+  } catch (err) {
+    console.error('[mail] gmail-api failed:', (err && err.message) || err);
+    throw err;
+  }
+  if (res.ok) {
+    console.log('[mail] gmail-api sent to', to);
+    return;
+  }
+  // ردّ الخطأ من Google: حقل error.message فقط (لا أسرار فيه)
+  let detail = '';
+  try {
+    const parsed = await res.json();
+    detail = (parsed && parsed.error && parsed.error.message) || '';
+  } catch {}
+  console.error('[mail] gmail-api failed:', res.status, detail || '(no detail)');
+  throw new Error(`فشل إرسال Gmail API: HTTP ${res.status}${detail ? ' — ' + detail : ''}`);
+}
+
 /** إرسال رسالة بريد — ترمي خطأً نظيفاً عند أي فشل (لا يتضمن أي بيانات حساسة). */
 async function sendMail({ to, subject, text }) {
   if (MAIL_OUTBOX) {
     fs.appendFileSync(MAIL_OUTBOX, JSON.stringify({ to, subject, text }) + '\n', 'utf8');
     return;
   }
-  if (!SMTP2GO_API_KEY && !(MAILJET_API_KEY && MAILJET_API_SECRET) && !BREVO_API_KEY && !(SMTP_USER && SMTP_PASS)) {
+  const gmailReady = gmailApiReady();
+  if (!gmailReady && !SMTP2GO_API_KEY && !(MAILJET_API_KEY && MAILJET_API_SECRET) && !BREVO_API_KEY && !(SMTP_USER && SMTP_PASS)) {
     throw new Error('إرسال البريد غير مفعّل');
   }
   try {
-    if (SMTP2GO_API_KEY) await sendViaSmtp2go({ to, subject, text });
+    if (gmailReady) await sendViaGmailApi({ to, subject, text });
+    else if (SMTP2GO_API_KEY) await sendViaSmtp2go({ to, subject, text });
     else if (MAILJET_API_KEY && MAILJET_API_SECRET) await sendViaMailjet({ to, subject, text });
     else if (BREVO_API_KEY) await sendViaBrevo({ to, subject, text });
     else await sendViaSmtp({ to, subject, text });
