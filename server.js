@@ -240,6 +240,30 @@ app.post('/api/logout', requireAuth, (req, res) => {
 
 app.get('/api/me', requireAuth, (req, res) => res.json({ user: selfUser(req.user) }));
 
+// ---------- إعدادات ICE للمكالمات ----------
+// STUN دائماً، وخوادم TURN تُضاف فقط عند ضبط TURN_USERNAME وTURN_CREDENTIAL
+// معاً في بيئة الخادم — بيانات الاعتماد تبقى في البيئة ولا تظهر في كود الواجهة.
+app.get('/api/ice-config', requireAuth, (req, res) => {
+  const iceServers = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ];
+  const turnUsername = process.env.TURN_USERNAME || '';
+  const turnCredential = process.env.TURN_CREDENTIAL || '';
+  if (turnUsername && turnCredential) {
+    const turnHost = process.env.TURN_HOST || 'global.relay.metered.ca';
+    for (const urls of [
+      `turn:${turnHost}:80`,
+      `turn:${turnHost}:443`,
+      `turn:${turnHost}:443?transport=tcp`,
+      `turns:${turnHost}:443?transport=tcp`,
+    ]) {
+      iceServers.push({ urls, username: turnUsername, credential: turnCredential });
+    }
+  }
+  res.json({ iceServers });
+});
+
 // ---------- الملف الشخصي: الصورة وتغيير الاسم ----------
 // الصورة الشخصية: ملف صورة رفعه المستخدم نفسه عبر /api/upload — يُحفظ مرجعه على سجلّه.
 app.post('/api/me/avatar', requireAuth, (req, res) => {
