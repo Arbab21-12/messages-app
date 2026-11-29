@@ -15,7 +15,12 @@
 // وإرسال Mailjet عبر HTTPS API على خادم رابع يقصده وهمي محلي آخر (ترويسة
 // مصادقة Basic وحمولة Messages + مسار فشل عند ردّ 401)، وإرسال SMTP2GO عبر
 // HTTPS API على خادم خامس يقصده وهمي محلي ثالث (ترويسة X-Smtp2go-Api-Key
-// وحمولة sender/to/text_body + مسار فشل عند ردّ 400)، وإشعارات Web Push على
+// وحمولة sender/to/text_body + مسار فشل عند ردّ 400)، وإرسال Gmail API عبر
+// HTTPS على خادم ثامن يقصده وهمي محلي رابع (تبادل رمز التحديث بصلاحية
+// gmail.send + ترويسة Bearer + فكّ رسالة raw RFC 822 والتحقق من المُرسِل
+// والموضوع العربي المشفّر ونص الرمز، ودورة ربط بريد كاملة عبر هذا المسار،
+// وتخزين رمز الوصول مؤقتاً بلا إعادة تبادل)، ومسار فشل تجديد الرمز على
+// خادم تاسع (طلب الرمز يرجع 502 ولا رمز صالحاً)، وإشعارات Web Push على
 // خادم سادس بمفاتيح VAPID مولّدة للاختبار ووضع الالتقاط PUSH_TEST_CAPTURE=1
 // (المفتاح العام، رفض اشتراك مشوّه 400، دورة اشتراك/إلغاء مع التحقق من
 // التخزين الفعلي في data.json وحدّ ٥ اشتراكات، والتقاط حمولة «رسالة» بلا أي
@@ -1487,6 +1492,165 @@ try {
   } finally {
     server6.kill();
     fs.rmSync(dataDir6, { recursive: true, force: true });
+  }
+
+  // 25) إرسال Gmail API عبر HTTPS: وهمي محلي واحد يحاكي Google (نقطة تبادل
+  // الرمز /token + نقطة الإرسال /gmail/v1/users/me/messages/send). خادم ثامن
+  // بمتغيرات GMAIL_API_* وبلا أي وسيلة أخرى وبلا صندوق صادر — دورة ربط
+  // البريد كاملة تمرّ عبر هذا المسار. وخادم تاسع بنفس الإعداد لكن الوهمي في
+  // وضع فشل التبادل من البداية (ذاكرة رمز باردة) → مسار الفشل الرشيق.
+  const gmailTokenReqs = [];
+  const gmailSendReqs = [];
+  let gmailMockMode = 'ok';
+  const gmailMock = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      if (req.url === '/token') {
+        gmailTokenReqs.push({ method: req.method, url: req.url, headers: req.headers, form: new URLSearchParams(rawBody) });
+        if (gmailMockMode === 'ok') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ access_token: 'test-token', token_type: 'Bearer', expires_in: 3600 }));
+        } else {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'server_error', error_description: 'mock token endpoint failure' }));
+        }
+        return;
+      }
+      if (req.url === '/gmail/v1/users/me/messages/send') {
+        let reqBody = {};
+        try { reqBody = JSON.parse(rawBody || '{}'); } catch {}
+        gmailSendReqs.push({ method: req.method, url: req.url, headers: req.headers, body: reqBody });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 'mock1', threadId: 'mock-thread-1' }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'unknown mock path' } }));
+    });
+  });
+  await new Promise((r) => gmailMock.listen(0, '127.0.0.1', r));
+  const gmailMockBase = `http://127.0.0.1:${gmailMock.address().port}`;
+  const gmailEnv = {
+    MAIL_OUTBOX: '', SMTP_USER: '', SMTP_PASS: '', ADMIN_USERNAME: '',
+    MAILJET_API_KEY: '', MAILJET_API_SECRET: '', SMTP2GO_API_KEY: '', BREVO_API_KEY: '',
+    GMAIL_API_CLIENT_ID: 'test-client-id', GMAIL_API_CLIENT_SECRET: 'test-client-secret',
+    GMAIL_API_REFRESH_TOKEN: 'test-refresh-token', GMAIL_API_FROM: 'gmail-sender@test.dev',
+    GMAIL_API_TOKEN_URL: `${gmailMockBase}/token`, GMAIL_API_BASE_URL: gmailMockBase,
+  };
+  const startGmailServer = (port, dir) => {
+    const s = spawn('node', ['server.js'], {
+      cwd: root,
+      env: { ...process.env, PORT: String(port), DATA_DIR: dir, ...gmailEnv },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    s.stderr.on('data', (d) => process.stderr.write(`[server-gmail-${port}] ` + d));
+    return s;
+  };
+  const apiGmailOn = (port) => async (p, { method = 'GET', token, body } = {}) => {
+    const res = await fetch(`http://localhost:${port}` + p, {
+      method,
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, data: await res.json().catch(() => ({})) };
+  };
+  const waitUpPort = async (port) => {
+    for (let i = 0; i < 50; i++) {
+      try { const r = await fetch(`http://localhost:${port}/api/health`); if (r.ok) return true; } catch { await wait(200); }
+    }
+    return false;
+  };
+  // فكّ رسالة raw (base64url → RFC 822): ترويسات + نص مفكوك من base64
+  const decodeRawMessage = (rawB64) => {
+    const rawText = Buffer.from(String(rawB64 || ''), 'base64url').toString('utf8');
+    const sep = rawText.indexOf('\r\n\r\n');
+    const head = sep >= 0 ? rawText.slice(0, sep) : rawText;
+    const bodyB64 = sep >= 0 ? rawText.slice(sep + 4) : '';
+    const headers = {};
+    for (const line of head.split('\r\n')) {
+      const i = line.indexOf(':');
+      if (i > 0) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+    }
+    return { headers, bodyText: Buffer.from(bodyB64.replace(/\s+/g, ''), 'base64').toString('utf8') };
+  };
+  const decodeSubjectHeader = (h) => {
+    const m = /^=\?UTF-8\?B\?([A-Za-z0-9+/=]+)\?=$/i.exec(h || '');
+    return m ? Buffer.from(m[1], 'base64').toString('utf8') : (h || '');
+  };
+
+  const dataDir8 = fs.mkdtempSync(path.join(os.tmpdir(), 'msgtest-gmail-'));
+  const server8 = startGmailServer(3226, dataDir8);
+  try {
+    const apiGmail = apiGmailOn(3226);
+    check('الخادم الثامن (Gmail API) أقلع', await waitUpPort(3226));
+    const regGm = await apiGmail('/api/register', { method: 'POST', body: { username: 'gmail_user', password: 'Gmail1234!' } });
+    check('تسجيل gmail_user على خادم Gmail API', regGm.status === 201 && !!regGm.data.token, `status=${regGm.status}`);
+    const tokGm = regGm.data.token;
+    gmailTokenReqs.length = 0;
+    gmailSendReqs.length = 0;
+    const gmSend = await apiGmail('/api/me/email', { method: 'POST', token: tokGm, body: { email: 'GmailTarget@Example.com' } });
+    check('طلب رمز تأكيد البريد عبر Gmail API ينجح (200)', gmSend.status === 200 && gmSend.data.ok === true,
+      `status=${gmSend.status} err=${gmSend.data.error || ''}`);
+    check('الوهمي استلم تبادل رمز واحداً وطلب إرسال واحداً فقط',
+      gmailTokenReqs.length === 1 && gmailSendReqs.length === 1,
+      `token=${gmailTokenReqs.length} send=${gmailSendReqs.length}`);
+    const tkReq = gmailTokenReqs[0] || { headers: {}, form: new URLSearchParams() };
+    check('طلب التبادل: POST /token بنوع refresh_token ورمز التحديث والعميل المضبوطين',
+      tkReq.method === 'POST' && tkReq.url === '/token' &&
+      tkReq.form.get('grant_type') === 'refresh_token' &&
+      tkReq.form.get('refresh_token') === 'test-refresh-token' &&
+      tkReq.form.get('client_id') === 'test-client-id',
+      `method=${tkReq.method} url=${tkReq.url} grant=${tkReq.form.get('grant_type') || ''}`);
+    const gmReq = gmailSendReqs[0] || { headers: {}, body: {} };
+    check('طلب الإرسال: POST إلى مسار Gmail API بترويسة Authorization: Bearer test-token',
+      gmReq.method === 'POST' && gmReq.url === '/gmail/v1/users/me/messages/send' &&
+      gmReq.headers['authorization'] === 'Bearer test-token',
+      `auth=${gmReq.headers['authorization'] || ''} url=${gmReq.url || ''}`);
+    const decoded = decodeRawMessage(gmReq.body.raw);
+    const gmCode = codeFromMail({ text: decoded.bodyText });
+    check('رسالة raw: المُرسِل GMAIL_API_FROM والمستقبِل الصحيح والموضوع العربي بعد فكّ التشفير',
+      decoded.headers['from'] === 'gmail-sender@test.dev' &&
+      decoded.headers['to'] === 'gmailtarget@example.com' &&
+      decodeSubjectHeader(decoded.headers['subject']) === 'رمز تأكيد البريد — رسائلي',
+      JSON.stringify(decoded.headers));
+    check('نص الرسالة المفكوك فيه رمز تأكيد من ٦ أرقام', !!gmCode, `body=${decoded.bodyText.slice(0, 60)}`);
+    const gmVerify = await apiGmail('/api/me/email/verify', { method: 'POST', token: tokGm, body: { code: gmCode } });
+    check('تأكيد البريد بالرمز المُرسل عبر Gmail API ينجح ويرجع البريد',
+      gmVerify.status === 200 && gmVerify.data.email === 'gmailtarget@example.com',
+      `status=${gmVerify.status} err=${gmVerify.data.error || ''}`);
+    const gmMe = await apiGmail('/api/me', { token: tokGm });
+    check('/api/me بعد تأكيد Gmail API: البريد مضبوط و emailVerified=true',
+      gmMe.data.user?.email === 'gmailtarget@example.com' && gmMe.data.user?.emailVerified === true,
+      JSON.stringify(gmMe.data.user || {}));
+    check('رمز الوصول مُخزَّن مؤقتاً: لا تبادل ثانٍ بعد إرسال ناجح واحد',
+      gmailTokenReqs.length === 1, `token=${gmailTokenReqs.length}`);
+  } finally {
+    server8.kill();
+    fs.rmSync(dataDir8, { recursive: true, force: true });
+  }
+
+  // مسار فشل التبادل: خادم تاسع بذاكرة رمز باردة والوهمي يردّ 500 على /token
+  gmailMockMode = 'tokenfail';
+  const dataDir9 = fs.mkdtempSync(path.join(os.tmpdir(), 'msgtest-gmailfail-'));
+  const server9 = startGmailServer(3227, dataDir9);
+  try {
+    const apiGmailFail = apiGmailOn(3227);
+    check('الخادم التاسع (Gmail API — فشل التبادل) أقلع', await waitUpPort(3227));
+    const regGf = await apiGmailFail('/api/register', { method: 'POST', body: { username: 'gmail_fail', password: 'Gmail1234!' } });
+    check('تسجيل gmail_fail على خادم فشل التبادل', regGf.status === 201 && !!regGf.data.token, `status=${regGf.status}`);
+    const gfSend = await apiGmailFail('/api/me/email', { method: 'POST', token: regGf.data.token, body: { email: 'fail@example.com' } });
+    check('عند فشل نقطة الرمز: طلب الرمز يرجع 502 «تعذّر إرسال البريد» بلا تعليق ولا انهيار',
+      gfSend.status === 502 && (gfSend.data.error || '').includes('تعذّر إرسال'),
+      `status=${gfSend.status} err=${gfSend.data.error || ''}`);
+    const gfVerify = await apiGmailFail('/api/me/email/verify', { method: 'POST', token: regGf.data.token, body: { code: '123456' } });
+    check('بعد فشل إرسال Gmail API لا يوجد رمز صالح (التأكيد يرجع 400)', gfVerify.status === 400, `status=${gfVerify.status}`);
+  } finally {
+    server9.kill();
+    gmailMock.close();
+    gmailMockMode = 'ok';
+    fs.rmSync(dataDir9, { recursive: true, force: true });
   }
 
   B2.close();
