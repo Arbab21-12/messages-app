@@ -1174,10 +1174,19 @@ const ICE_CONFIG = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    // خوادم TURN مجانية (Open Relay): ترحيل الوسائط عند تعذّر الاتصال المباشر
+    // بسبب NAT متماثل أو شبكة مقيّدة (بيانات الجوال وكثير من شبكات Wi-Fi)
+    { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turns:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
   ],
 };
 const RING_TIMEOUT_MS = 30000;
-let call = null; // { peer, type, role, status, pc, localStream, connectedAt, acceptedAt, timer, ringTimeout, pendingIce }
+// مهلة إنشاء الاتصال بعد قبول المكالمة: إن لم يصل RTCPeerConnection لحالة
+// «connected» خلالها تُنهى المكالمة برسالة واضحة بدل بقائها معلّقة بلا صوت.
+const CONNECT_WATCHDOG_MS = 25000;
+let call = null; // { peer, type, role, status, pc, localStream, connectedAt, acceptedAt, timer, ringTimeout, connectWatchdog, iceRestartTried, pendingIce }
 
 function callSend(obj) {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
@@ -1363,6 +1372,7 @@ function teardownCallMedia() {
   stopRingtone();
   if (!call) return;
   if (call.ringTimeout) clearTimeout(call.ringTimeout);
+  if (call.connectWatchdog) clearTimeout(call.connectWatchdog);
   if (call.timer) clearInterval(call.timer);
   if (call.pc) { try { call.pc.close(); } catch {} }
   stopCallAudioChains();
@@ -1398,6 +1408,23 @@ function startCallTimer() {
   call.timer = setInterval(() => {
     if (call) $('call-status').textContent = fmtCallDuration(callDurationSeconds());
   }, 500);
+}
+// حارس إنشاء الاتصال: يُسلَّح لحظة تصبح المكالمة «نشطة» عند الطرفين (المتصل بعد
+// وصول القبول، والمتلقّي بعد إجابته). إن لم يتصل RTCPeerConnection خلال المهلة
+// تُنهى المكالمة برسالة واضحة ويُبلَّغ الطرف الآخر — بدل تعليقها بلا صوت وبلا عدّاد.
+// يُلغى تلقائياً عند نجاح الاتصال (في onconnectionstatechange) أو عند أي إنهاء
+// (في teardownCallMedia).
+function armConnectWatchdog() {
+  if (!call) return;
+  if (call.connectWatchdog) clearTimeout(call.connectWatchdog);
+  call.connectWatchdog = setTimeout(() => {
+    if (!call) return;
+    call.connectWatchdog = null;
+    if (call.status === 'active' && !call.connectedAt && call.pc && call.pc.connectionState !== 'connected') {
+      callSend({ type: 'call_end', to: call.peer });
+      endCallWithMessage('تعذّر إنشاء الاتصال — جرّب شبكة مختلفة');
+    }
+  }, CONNECT_WATCHDOG_MS);
 }
 
 // ----- تحسين جودة صوت المكالمات (v1.10.0) -----
@@ -1768,9 +1795,18 @@ function setupPeerConnection() {
     if (!call || call.pc !== pc) return;
     if (pc.connectionState === 'connected' && !call.connectedAt) {
       call.connectedAt = Date.now();
+      if (call.connectWatchdog) { clearTimeout(call.connectWatchdog); call.connectWatchdog = null; }
       startCallTimer();
       // إعادة تطبيق سقف بت الصوت بعد قيام الاتصال (بعض المتصفحات ترفضه قبلها)
       if (callEnhanceOn()) for (const sender of pc.getSenders()) tuneAudioSender(sender);
+    } else if (pc.connectionState === 'failed' && call.status === 'active' && !call.connectedAt) {
+      // فشل ICE قبل أي اتصال ناجح: محاولة إعادة ICE واحدة عبر مسار التفاوض
+      // القائم (معالجة التصادم الحالية تحمي من تزامن المحاولتين عند الطرفين).
+      // إن فشلت أيضاً يتكفّل حارس الاتصال بإنهاء المكالمة برسالة واضحة.
+      if (!call.iceRestartTried) {
+        call.iceRestartTried = true;
+        try { pc.restartIce(); negotiate(); } catch {}
+      }
     } else if ((pc.connectionState === 'failed' || pc.connectionState === 'disconnected') && call.status === 'active' && call.connectedAt) {
       callSend({ type: 'call_end', to: call.peer, duration: callDurationSeconds() });
       endCallWithMessage('انقطع الاتصال');
@@ -1798,7 +1834,7 @@ async function startCall(type) {
   call = {
     peer, type, role: 'caller', status: 'outgoing',
     pc: null, localStream: stream, connectedAt: null, acceptedAt: null,
-    timer: null, ringTimeout: null, pendingIce: [], makingOffer: false,
+    timer: null, ringTimeout: null, connectWatchdog: null, iceRestartTried: false, pendingIce: [], makingOffer: false,
     speaker: type === 'video', // الفيديو: مكبر صوت افتراضياً — الصوتية: سماعة الهاتف
     avatar: avatarFor(peer),
   };
@@ -1825,7 +1861,7 @@ function handleCallEvent(data) {
         peer: data.from, type: data.callType === 'video' ? 'video' : 'voice',
         role: 'callee', status: 'incoming',
         pc: null, localStream: null, connectedAt: null, acceptedAt: null,
-        timer: null, ringTimeout: null, pendingIce: [], makingOffer: false,
+        timer: null, ringTimeout: null, connectWatchdog: null, iceRestartTried: false, pendingIce: [], makingOffer: false,
         speaker: data.callType === 'video',
         avatar: data.avatar || avatarFor(data.from),
       };
@@ -1845,6 +1881,7 @@ function handleCallEvent(data) {
       call.acceptedAt = Date.now();
       showCallOverlay('active');
       negotiate();
+      armConnectWatchdog();
       break;
     }
     case 'call_offer': {
@@ -1921,6 +1958,7 @@ $('call-accept').onclick = async () => {
   setupPeerConnection();
   showCallOverlay('active');
   callSend({ type: 'call_accept', to: call.peer });
+  armConnectWatchdog();
 };
 $('call-reject').onclick = () => {
   if (!call) return;
