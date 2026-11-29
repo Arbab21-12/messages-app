@@ -365,6 +365,7 @@ $('logout-btn').onclick = async () => {
   cleanupCall();
   try { await api('/api/logout', { method: 'POST' }); } catch {}
   token = null; me = null; currentChat = null;
+  iceConfig = null; iceConfigPromise = null; // يُعاد جلبه بجلسة الدخول التالية
   localStorage.removeItem('msg_token');
   if (ws) ws.close();
   show('auth-screen');
@@ -380,6 +381,7 @@ async function enterApp() {
   $('people-directory').hidden = !isAdminMe();
   $('people-social').hidden = isAdminMe();
   show('main-screen');
+  loadIceConfig(); // جلب إعداد ICE (فيه TURN) من الخادم — في الخلفية، وفشله لا يعطّل شيئاً
   connectWs();
   await loadConversations();
   if (!isAdminMe()) loadFriendState(); // تهيئة شارة طلبات الصداقة
@@ -1170,18 +1172,38 @@ function escapeHtml(s) {
 }
 
 // ---------- المكالمات (WebRTC — الإشارة عبر خادمنا، والوسائط مباشرة بين الجهازين) ----------
-const ICE_CONFIG = {
+// إعداد ICE الاحتياطي المدمج (STUN فقط) — يُستخدم حتى يصل إعداد الخادم.
+// إعداد الخادم يأتي من /api/ice-config بعد تسجيل الدخول، وفيه خوادم TURN
+// (لترحيل الوسائط عند تعذّر الاتصال المباشر بسبب NAT متماثل أو شبكة مقيّدة)
+// عند ضبط بياناتها في بيئة الخادم — لا بيانات اعتماد إطلاقاً في هذا الملف.
+const FALLBACK_ICE_CONFIG = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
-    // خوادم TURN مجانية (Open Relay): ترحيل الوسائط عند تعذّر الاتصال المباشر
-    // بسبب NAT متماثل أو شبكة مقيّدة (بيانات الجوال وكثير من شبكات Wi-Fi)
-    { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
-    { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
-    { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
-    { urls: 'turns:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
   ],
 };
+let iceConfig = null; // إعداد الخادم المجلوب — null = لم يُجلب بعد (أو فشل جلبه)
+let iceConfigPromise = null; // جلب جارٍ — يُشارك بين كل الطلبات المتزامنة
+/** جلب إعداد ICE من الخادم مرة واحدة في الجلسة؛ أي فشل يبقي الاحتياطي صامتاً. */
+function loadIceConfig() {
+  if (iceConfig) return Promise.resolve(iceConfig);
+  if (!iceConfigPromise) {
+    iceConfigPromise = api('/api/ice-config')
+      .then((data) => {
+        if (data && Array.isArray(data.iceServers) && data.iceServers.length) {
+          iceConfig = { iceServers: data.iceServers };
+        }
+        return iceConfig;
+      })
+      .catch(() => null)
+      .finally(() => { iceConfigPromise = null; });
+  }
+  return iceConfigPromise;
+}
+/** الإعداد الفعّال الآن: إعداد الخادم إن وصل، وإلا الاحتياطي. */
+function currentIceConfig() {
+  return iceConfig || FALLBACK_ICE_CONFIG;
+}
 const RING_TIMEOUT_MS = 30000;
 // مهلة إنشاء الاتصال بعد قبول المكالمة: إن لم يصل RTCPeerConnection لحالة
 // «connected» خلالها تُنهى المكالمة برسالة واضحة بدل بقائها معلّقة بلا صوت.
@@ -1730,7 +1752,7 @@ async function negotiate() {
   } catch {} finally { if (call) call.makingOffer = false; }
 }
 function setupPeerConnection() {
-  const pc = new RTCPeerConnection(ICE_CONFIG);
+  const pc = new RTCPeerConnection(currentIceConfig());
   call.pc = pc;
   // تحسين الإرسال: يمرّ صوت الميكروفون عبر سلسلة المعالجة قبل إضافته للاتصال
   // (مسار الفيديو يمرّ كما هو دون لمس). عند فشل بناء السلسلة يُضاف المسار الخام.
@@ -1838,6 +1860,7 @@ async function startCall(type) {
     speaker: type === 'video', // الفيديو: مكبر صوت افتراضياً — الصوتية: سماعة الهاتف
     avatar: avatarFor(peer),
   };
+  await loadIceConfig(); // إن لم يصل إعداد الخادم بعد، انتظره (لا يرمي أبداً — يبقى الاحتياطي عند الفشل)
   setupPeerConnection();
   showCallOverlay('outgoing');
   callSend({ type: 'call_invite', to: peer, callType: type });
@@ -1955,6 +1978,7 @@ $('call-accept').onclick = async () => {
   call.localStream = stream;
   call.status = 'active';
   call.acceptedAt = Date.now();
+  await loadIceConfig(); // إن لم يصل إعداد الخادم بعد، انتظره (لا يرمي أبداً — يبقى الاحتياطي عند الفشل)
   setupPeerConnection();
   showCallOverlay('active');
   callSend({ type: 'call_accept', to: call.peer });
