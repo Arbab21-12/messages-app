@@ -37,7 +37,11 @@
 // (إرسال/تكرار/تلميح pending_in/رفض/إعادة/قبول/إلغاء/إلغاء صداقة)، بوابة بدء
 // المحادثات الجديدة (REST وWebSocket والمكالمات) مع بقاء المحادثات القائمة
 // مفتوحة دائماً، تجاوز المالك الكامل، وتقييد دليل /api/users للعاديين
-// (أصدقاء وشركاء محادثات فقط)، والتقاط Push لطلب صداقة على الخادم السادس.
+// (أصدقاء وشركاء محادثات فقط)، والتقاط Push لطلب صداقة على الخادم السادس،
+// وإعداد ICE للمكالمات من الخادم (GET /api/ice-config): رفض 401 بلا جلسة،
+// وSTUN فقط على الخادم الرئيسي بلا متغيرات TURN، وإدخالات TURN الأربع
+// (بمضيف وبيانات اعتماد من البيئة) على خادم عاشر بمتغيرات كاملة، وغيابها
+// على خادم حادٍ عشر باسم مستخدم TURN وحده بلا كلمة مرور.
 // التشغيل: npm test
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -108,7 +112,7 @@ function startServer(extraEnv = {}) {
   s.stderr.on('data', (d) => process.stderr.write('[server] ' + d));
   return s;
 }
-let server = startServer({ ADMIN_USERNAME: 'admin_test', MAIL_OUTBOX: outboxPath, SMTP2GO_API_KEY: '' });
+let server = startServer({ ADMIN_USERNAME: 'admin_test', MAIL_OUTBOX: outboxPath, SMTP2GO_API_KEY: '', TURN_USERNAME: '', TURN_CREDENTIAL: '', TURN_HOST: '' });
 
 // صندوق الصادر (MAIL_OUTBOX): سطر JSON لكل رسالة — تُستخرج منه رموز التأكيد
 function readOutbox() {
@@ -1651,6 +1655,95 @@ try {
     gmailMock.close();
     gmailMockMode = 'ok';
     fs.rmSync(dataDir9, { recursive: true, force: true });
+  }
+
+  // 26) إعداد ICE للمكالمات من الخادم (GET /api/ice-config): الخادم الرئيسي
+  // بلا متغيرات TURN (مصفّاة صراحةً عند إقلاعه) → 401 بلا جلسة وSTUN فقط
+  // بجلسة. خادم عاشر بمتغيرات TURN كاملة ومضيف مخصص → STUN ثم إدخالات
+  // TURN الأربع ببيانات البيئة حرفياً. خادم حادٍ عشر باسم مستخدم TURN
+  // وحده (بلا كلمة مرور) → لا إدخالات TURN.
+  const iceNoAuth = await api('/api/ice-config');
+  check('/api/ice-config بلا جلسة يرجع 401', iceNoAuth.status === 401, `status=${iceNoAuth.status}`);
+  const iceMain = await api('/api/ice-config', { token: regA.data.token });
+  const mainServers = Array.isArray(iceMain.data.iceServers) ? iceMain.data.iceServers : [];
+  check('/api/ice-config بجلسة صالحة يرجع 200', iceMain.status === 200, `status=${iceMain.status}`);
+  check('بلا متغيرات TURN: خادما STUN من Google فقط وبلا أي بيانات اعتماد',
+    mainServers.length === 2 &&
+    mainServers[0].urls === 'stun:stun.l.google.com:19302' &&
+    mainServers[1].urls === 'stun:stun1.l.google.com:19302' &&
+    mainServers.every((s) => !s.username && !s.credential),
+    JSON.stringify(mainServers));
+
+  const startIceServer = (port, dir, extraEnv) => {
+    const s = spawn('node', ['server.js'], {
+      cwd: root,
+      env: { ...process.env, PORT: String(port), DATA_DIR: dir, ADMIN_USERNAME: '', MAIL_OUTBOX: '', ...extraEnv },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    s.stderr.on('data', (d) => process.stderr.write(`[server-ice-${port}] ` + d));
+    return s;
+  };
+  const apiOn = (port) => async (p, { method = 'GET', token, body } = {}) => {
+    const res = await fetch(`http://localhost:${port}` + p, {
+      method,
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, data: await res.json().catch(() => ({})) };
+  };
+
+  const dataDir10 = fs.mkdtempSync(path.join(os.tmpdir(), 'msgtest-ice-'));
+  const server10 = startIceServer(3228, dataDir10, {
+    TURN_USERNAME: 'turn_user_test', TURN_CREDENTIAL: 'turn_secret_test', TURN_HOST: 'turn.example.test',
+  });
+  try {
+    const apiIce = apiOn(3228);
+    check('الخادم العاشر (TURN مضبوط) أقلع', await waitUpPort(3228));
+    const iceNoAuth10 = await apiIce('/api/ice-config');
+    check('/api/ice-config على خادم TURN بلا جلسة يرجع 401', iceNoAuth10.status === 401, `status=${iceNoAuth10.status}`);
+    const regIce = await apiIce('/api/register', { method: 'POST', body: { username: 'ice_user', password: 'IcePass123!' } });
+    check('تسجيل ice_user على خادم TURN', regIce.status === 201 && !!regIce.data.token, `status=${regIce.status}`);
+    const iceTurn = await apiIce('/api/ice-config', { token: regIce.data.token });
+    const turnServers = Array.isArray(iceTurn.data.iceServers) ? iceTurn.data.iceServers : [];
+    const turnEntries = turnServers.filter((s) => s.username);
+    check('بمتغيرات TURN كاملة: STUN أولاً ثم ٤ إدخالات TURN بالمضيف المضبوط وبالترتيب',
+      iceTurn.status === 200 && turnServers.length === 6 &&
+      turnServers[0].urls === 'stun:stun.l.google.com:19302' &&
+      turnServers[1].urls === 'stun:stun1.l.google.com:19302' &&
+      turnEntries.map((s) => s.urls).join('|') === [
+        'turn:turn.example.test:80',
+        'turn:turn.example.test:443',
+        'turn:turn.example.test:443?transport=tcp',
+        'turns:turn.example.test:443?transport=tcp',
+      ].join('|'),
+      JSON.stringify(turnServers));
+    check('إدخالات TURN تحمل اسم المستخدم وكلمة المرور من البيئة حرفياً',
+      turnEntries.length === 4 &&
+      turnEntries.every((s) => s.username === 'turn_user_test' && s.credential === 'turn_secret_test'),
+      JSON.stringify(turnEntries));
+  } finally {
+    server10.kill();
+    fs.rmSync(dataDir10, { recursive: true, force: true });
+  }
+
+  const dataDir11 = fs.mkdtempSync(path.join(os.tmpdir(), 'msgtest-icepartial-'));
+  const server11 = startIceServer(3229, dataDir11, {
+    TURN_USERNAME: 'turn_user_only', TURN_CREDENTIAL: '', TURN_HOST: 'turn.example.test',
+  });
+  try {
+    const apiIcePartial = apiOn(3229);
+    check('الخادم الحادي عشر (TURN جزئي) أقلع', await waitUpPort(3229));
+    const regIceP = await apiIcePartial('/api/register', { method: 'POST', body: { username: 'ice_partial', password: 'IcePass123!' } });
+    check('تسجيل ice_partial على خادم TURN الجزئي', regIceP.status === 201 && !!regIceP.data.token, `status=${regIceP.status}`);
+    const icePartial = await apiIcePartial('/api/ice-config', { token: regIceP.data.token });
+    const partialServers = Array.isArray(icePartial.data.iceServers) ? icePartial.data.iceServers : [];
+    check('اسم مستخدم TURN بلا كلمة مرور: لا إدخالات TURN (STUN فقط)',
+      icePartial.status === 200 && partialServers.length === 2 &&
+      partialServers.every((s) => !s.username && !s.credential),
+      JSON.stringify(partialServers));
+  } finally {
+    server11.kill();
+    fs.rmSync(dataDir11, { recursive: true, force: true });
   }
 
   B2.close();
